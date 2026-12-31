@@ -24,6 +24,8 @@ names the fixture that proves it and the CI step that runs that fixture.
 
 ## What each row means
 
+To see what the export map resolves to locally, run `npm run build && npm run exports:print`. It prints each subpath, its targets and whether each target exists, and exits non-zero if any are missing. It is a local aid; the CI-executed gate for the export map is `npm run test:exports`.
+
 **Node 24+, ESM only.** `package.json` declares `"type": "module"`,
 `"engines": { "node": ">=24" }`, and a single root export with `types` and
 `import` conditions. The published `main` is ESM. This is the one runtime the
@@ -49,6 +51,18 @@ and `npm run test:pack` install the tarball into a temporary consumer and prove
 the published file set, the export-map resolution, and the shipped declarations.
 A source-tree type-check cannot see a missing or mis-pathed declaration in the
 published package.
+
+## Node.js: tested versus supported
+
+| Status | Node.js version | What it means |
+| --- | --- | --- |
+| Tested | `24` | Every workflow in `.github/workflows/` and `.nvmrc` use this major. All gates run on it for each pull request. |
+| Supported | `>=24` | The `engines.node` range. A bug on any version in it is a bug here, but majors other than the tested one are not run in CI, so a break there can go unnoticed until it is reported. |
+
+A version bump must keep the two consistent:
+`tests/unit/node-version-parity.test.ts` fails when `.nvmrc` or a workflow names a
+version outside `engines.node`, or when the `Tested` row names a major that they
+do not.
 
 ## Unsupported, stated plainly
 
@@ -80,9 +94,10 @@ changes.
 
 ### Node.js upgrade (for example 24 → 26)
 
-1. Bump `engines.node` in `package.json` and the `node-version` in every
-   `.github/workflows/*.yml` job.
-2. Raise the minimum in the `Node.js >=24` rows of this table.
+1. Bump `engines.node` in `package.json`, `.nvmrc`, and the `node-version` in
+   every `.github/workflows/*.yml` job.
+2. Raise the minimum in the `Node.js >=24` rows of this table, and update the
+   [tested versus supported](#nodejs-tested-versus-supported) table.
 3. Run the full offline gates locally on the new major: `npm run typecheck`,
    `npm run lint`, `npm test`, `npm run test:browser`, `npm run test:pack`.
 4. Drop the old major from the table only after it is no longer the CI runtime;

@@ -27,7 +27,10 @@ import {
   SignerTimeoutError,
   SigningError,
   SimulationError,
+  brandGuardErrorClass,
   guardErrorToJSON,
+  redactedErrorMessage,
+  sanitizeSurfacedError,
   type GuardErrorJSON,
 } from "./errors.ts";
 import { GUARD_AUTH_RESULTS, decodeAuthDecision } from "./events.ts";
@@ -66,6 +69,7 @@ import {
   isSequenceNumberFailure,
   isStaleLedgerResourceFailure,
   normalizeFeeStroops,
+  parseInclusionFee,
   parseSimulationResourceFee,
   refreshNearExpiryAuthEntries,
   signAccountAuthEntry,
@@ -233,7 +237,9 @@ export async function withRpcAbort<T>(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(error);
+        // Scrub URL credentials from transport errors at the RPC boundary, so
+        // every caller that awaits this call sees a safe error message/fields.
+        reject(sanitizeSurfacedError(error));
       },
     );
   });
@@ -385,6 +391,7 @@ export class InvokeRetryError extends Error {
     return guardErrorToJSON(this);
   }
 }
+brandGuardErrorClass(InvokeRetryError);
 
 export type InvokeDryRunVerdict = "admissible" | "blocked" | "undetermined";
 
@@ -585,7 +592,9 @@ export interface InvokeParams {
    */
   maxRetries?: number | undefined;
   /** Custom inclusion fee (used internally during fee-bump retries). */
-  fee?: bigint | string | undefined;
+  fee?: bigint | string | number | null | undefined;
+  /** Configurable inclusion fee in stroops for assembled transactions and dry-run estimates. */
+  inclusionFee?: bigint | string | number | null | undefined;
   /**
    * Caller-owned cancellation. When aborted, the pipeline stops at the next
    * RPC boundary and `invoke()` returns its `error` outcome carrying an
@@ -1040,7 +1049,7 @@ function resolveFeeBumpOptions(params: InvokeParams): {
     feeMultiplier: params.feeBump?.feeMultiplier ?? 2,
     initialInclusionFee:
       params.feeBump?.initialInclusionFee === undefined
-        ? BigInt(INCLUSION_FEE)
+        ? parseInclusionFee(params.inclusionFee ?? params.fee)
         : normalizeFeeStroops(
             params.feeBump.initialInclusionFee,
             "feeBump.initialInclusionFee",
@@ -2119,7 +2128,7 @@ async function invokeDryRun(
       // never came from the host, so the verdict degrades to undetermined.
       verdict = "undetermined";
       detail = `enforced simulation succeeded but returned an invalid resource fee: ${
-        cause instanceof Error ? cause.message : String(cause)
+        redactedErrorMessage(cause)
       }`;
       error =
         cause instanceof GuardError
@@ -2136,7 +2145,7 @@ async function invokeDryRun(
   const feesStartedAt = performance.now();
   const fees: FeeBreakdown =
     verdict === "admissible"
-      ? feeBreakdown(resourceFee)
+      ? feeBreakdown(resourceFee, params.inclusionFee ?? params.fee)
       : {
           resourceFeeStroops: 0n,
           inclusionFeeStroops: 0n,
@@ -2210,7 +2219,9 @@ async function invokePipeline(
   const enforced = await enforceCall(
     {
       ...params,
-      ...(options?.inclusionFee !== undefined ? { fee: options.inclusionFee } : {}),
+      ...(options?.inclusionFee !== undefined
+        ? { inclusionFee: options.inclusionFee, fee: options.inclusionFee }
+        : {}),
     },
     attempt,
     { deadline: options?.deadline, clock: options?.clock },
@@ -2244,12 +2255,12 @@ async function invokePipeline(
       operation: enforced.operation,
       networkPassphrase: params.networkPassphrase,
       guard: params.guardAuth?.guard ?? null,
-      ...(options?.inclusionFee !== undefined ? { inclusionFee: options.inclusionFee } : {}),
+      inclusionFee: options?.inclusionFee ?? params.inclusionFee ?? params.fee,
     });
   } catch (cause) {
     // The enforced simulation passed, so a failure to turn its result into a
     // transaction is a defect in construction — never a guardrail deciding.
-    const detail = `transaction assembly failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+    const detail = `transaction assembly failed: ${redactedErrorMessage(cause)}`;
     return {
       kind: "error",
       detail,
@@ -2296,7 +2307,9 @@ async function invokePipeline(
   } catch (error) {
     if (error instanceof RpcTimeoutError) throw error;
     const typed =
-      error instanceof GuardError ? error : new BroadcastError(String(error), { cause: error });
+      error instanceof GuardError
+        ? error
+        : new BroadcastError(redactedErrorMessage(error), { cause: error });
     return {
       kind: "error",
       detail: typed.message,
@@ -2423,7 +2436,7 @@ export async function enforceCall(
     } catch (error) {
       return {
         kind: "error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: redactedErrorMessage(error),
         error:
           error instanceof SigningError
             ? error
@@ -2470,7 +2483,7 @@ export async function enforceCall(
       operation,
       networkPassphrase,
       guard: params.guardAuth?.guard ?? null,
-      fee: params.fee,
+      inclusionFee: params.inclusionFee ?? params.fee,
     });
     first = await withStepTiming(
       onStep,
@@ -2485,12 +2498,15 @@ export async function enforceCall(
     // Ledger lookup or transport failure: the guard was never asked, so this is
     // `undetermined` rather than a refusal. The original error is kept as the
     // typed cause — it is the only thing that explains *why* the probe failed.
+    // A transport error can carry the RPC URL (and any credentials in it), so
+    // both the detail line and the cause are scrubbed of URL credentials.
+    const safeError = sanitizeSurfacedError(error);
     return {
       kind: "error",
-      detail: `probe failed: ${error instanceof Error ? error.message : String(error)}`,
+      detail: `probe failed: ${redactedErrorMessage(safeError)}`,
       error: new SimulationError("authorization probe failed", {
         stage: "probe",
-        cause: error,
+        cause: safeError,
       }),
       diagnosticEvents: [],
     };
@@ -2531,7 +2547,7 @@ export async function enforceCall(
     try {
       requiredAuth = requiredAuthorizationEntries(success);
     } catch (cause) {
-      const detail = cause instanceof Error ? cause.message : String(cause);
+      const detail = redactedErrorMessage(cause);
       throw new SigningStageError(
         detail,
         cause instanceof ContractResponseError
@@ -2578,9 +2594,9 @@ export async function enforceCall(
         address = Address.fromScAddress(addressCredentials.address).toString();
       } catch (cause) {
         const detail = `required authorization has an invalid address payload: ${
-          cause instanceof Error ? cause.message : String(cause)
+                    redactedErrorMessage(cause)
         }`;
-        throw new SigningStageError(detail, new SigningError(detail, { cause }));
+          throw new SigningStageError(detail, new SigningError(detail, { cause }));
       }
 
       if (params.guardAuth && address === params.guardAuth.guard) {
@@ -2607,7 +2623,7 @@ export async function enforceCall(
           );
         } catch (error) {
           const detail = `could not sign guard authorization for ${address}: ${
-            error instanceof Error ? error.message : String(error)
+            redactedErrorMessage(error)
           }`;
           throw new SigningStageError(
             detail,
@@ -2645,7 +2661,7 @@ export async function enforceCall(
         );
       } catch (error) {
         const detail = `could not sign authorization for ${address}: ${
-          error instanceof Error ? error.message : String(error)
+          redactedErrorMessage(error)
         }`;
         throw new SigningStageError(detail, new SigningError(detail, { address, cause: error }));
       }
@@ -2669,7 +2685,7 @@ export async function enforceCall(
         if (cause instanceof RpcTimeoutError) throw cause;
         throw new SigningStageError(
           `could not read the current ledger to refresh auth entries: ${
-            cause instanceof Error ? cause.message : String(cause)
+            redactedErrorMessage(cause)
           }`,
           new AuthRefreshError("could not read the current ledger to refresh auth entries", {
             currentLedger: null,
@@ -2734,7 +2750,7 @@ export async function enforceCall(
       } catch (error) {
         if (error instanceof RpcTimeoutError) throw error;
         const detail = `could not refresh a near-expiry auth entry: ${
-          error instanceof Error ? error.message : String(error)
+          redactedErrorMessage(error)
         }`;
         throw new SigningStageError(
           detail,
@@ -2792,7 +2808,7 @@ export async function enforceCall(
           operation: authorized,
           networkPassphrase,
           guard: params.guardAuth?.guard ?? null,
-          fee: params.fee,
+          inclusionFee: params.inclusionFee ?? params.fee,
         });
         return { operation: authorized, response: await server.simulateTransaction(enforcingTx) };
       },
@@ -2805,7 +2821,7 @@ export async function enforceCall(
     return {
       kind: "error",
       detail: `enforced simulation could not be prepared or run: ${
-        cause instanceof Error ? cause.message : String(cause)
+        redactedErrorMessage(cause)
       }`,
       error: new SimulationError("enforced simulation could not be prepared or run", {
         stage: "simulate",
@@ -2887,11 +2903,7 @@ export async function enforceCall(
       (enforced as rpc.Api.SimulateTransactionSuccessResponse).minResourceFee,
       { stage: "simulate" },
     );
-    const inclusionFeeStroops =
-      params.fee === undefined
-        ? BigInt(INCLUSION_FEE)
-        : normalizeFeeStroops(params.fee, "fee", false);
-    const fees = feeBreakdown(resourceFeeStroops, inclusionFeeStroops);
+    const fees = feeBreakdown(resourceFeeStroops, params.inclusionFee ?? params.fee);
     if (fees.totalFeeStroops > ceiling) {
       const error = new FeeCapExceededError({
         maxFeeCap: ceiling,

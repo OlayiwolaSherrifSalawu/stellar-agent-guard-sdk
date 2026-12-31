@@ -27,24 +27,33 @@ export {
   BroadcastError,
   ContractResponseError,
   FeeCapExceededError,
+  GUARD_ERROR_CODES,
   GuardError,
   GuardUndeterminedError,
   InvalidFeeCeilingError,
   InvalidInputError,
+  isGuardError,
   PolicyDecodeError,
   PolicyEncodeError,
   PolicyFileReadError,
+  PolicyFileTooLargeError,
   PolicyValidationError,
   SignerTimeoutError,
   SigningError,
   RateLimitedError,
   SimulationError,
+  GUARD_ERROR_DOCS_BASE_URL,
+  guardErrorDocsAnchor,
+  guardErrorDocsUrl,
 } from "./errors.ts";
 
 export { isFailClosed, isRetryable } from "./error-predicates.ts";
 export type { ErrorDisposition, KnownErrorClass } from "./error-predicates.ts";
 
-export type { PolicyEncodingFailure, PolicyEncodingRuleId } from "./errors.ts";
+export type { GuardErrorCode, PolicyEncodingFailure, PolicyEncodingRuleId } from "./errors.ts";
+
+export { toUserMessage } from "./user-message.ts";
+export type { UserMessage } from "./user-message.ts";
 
 export { FakeClock, systemClock } from "./clock.ts";
 
@@ -277,6 +286,7 @@ export {
   FEE_PERCENTILES,
   STROOPS_PER_XLM,
   describeCostDecision,
+  evaluateFeeCeiling,
   exceedsCeiling,
   feeBreakdown,
   formatFee,
@@ -296,6 +306,8 @@ export type {
   CostWithDecision,
   FeeBreakdown,
   FeeBumpBreakdown,
+  FeeCeilingVerdict,
+  FeeCeilingVerdictKind,
   FeePercentile,
   FeeSource,
   FeeStatsProvider,
@@ -365,6 +377,7 @@ export {
 
 export {
   DEFAULT_AUTH_REFRESH_MARGIN_LEDGERS,
+  DEFAULT_INCLUSION_FEE_STROOPS,
   DEFAULT_WAIT_POLL_INTERVAL_MS,
   DEFAULT_WAIT_TIMEOUT_MS,
   GUARD_STORAGE_KEYS,
@@ -383,6 +396,7 @@ export {
   isStaleLedgerResourceFailure,
   isValidAgentPublicKey,
   keypairAgentSigner,
+  parseInclusionFee,
   refreshNearExpiryAuthEntries,
   toAgentSigner,
   validateAgentPublicKey,
@@ -459,10 +473,13 @@ export {
 
 export {
   DEFAULT_HEARTBEAT_RETRY_OPTIONS,
+  HEARTBEAT_STATE_STORE_VERSION,
   HeartbeatBlockedError,
   HeartbeatDryRunError,
   HeartbeatIntervalError,
+  HeartbeatStateStoreError,
   InMemoryHeartbeatStateStore,
+  JsonFileHeartbeatStateStore,
   heartbeat,
   isRetryableHeartbeatFailure,
   readGuardStatus,
@@ -482,6 +499,7 @@ export {
   type HeartbeatSubmission,
   type HeartbeatSummary,
   type HeartbeatSubmitContext,
+  type JsonFileHeartbeatStateStoreOptions,
   type SubmitHeartbeatParams,
 } from "./heartbeat.ts";
 

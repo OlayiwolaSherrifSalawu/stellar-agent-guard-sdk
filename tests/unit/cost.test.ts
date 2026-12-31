@@ -23,6 +23,7 @@ import {
   CostPreChecker,
   STROOPS_PER_XLM,
   describeCostDecision,
+  evaluateFeeCeiling,
   exceedsCeiling,
   feeBreakdown,
   formatFee,
@@ -36,7 +37,7 @@ import {
   type WindowSpendSnapshot,
 } from "../../src/cost.ts";
 import { InvalidFeeCeilingError, InvalidInputError } from "../../src/errors.ts";
-import { INCLUSION_FEE } from "../../src/tx.ts";
+import { INCLUSION_FEE, MAX_FEE_STROOPS, normalizeFeeStroops } from "../../src/tx.ts";
 import { unsafeContractAddress } from "../../src/policy.ts";
 import type { PreFlightDecision } from "../../src/preflight.ts";
 import type { ContractCall } from "../../src/tx.ts";
@@ -164,6 +165,120 @@ describe("feeBreakdown", () => {
 
   it("prices a zero-resource call as exactly the inclusion fee", () => {
     assert.equal(feeBreakdown(0n).totalFeeStroops, BigInt(INCLUSION_FEE));
+  });
+});
+
+describe("feeBreakdown with custom inclusion fee (#310)", () => {
+  it("defaults to 100 stroops when unspecified", () => {
+    const fees = feeBreakdown(500n);
+    assert.equal(fees.resourceFeeStroops, 500n);
+    assert.equal(fees.inclusionFeeStroops, 100n);
+    assert.equal(fees.totalFeeStroops, 600n);
+  });
+
+  it("accepts custom bigint, string, and number inclusion fees", () => {
+    assert.equal(feeBreakdown(500n, 250n).inclusionFeeStroops, 250n);
+    assert.equal(feeBreakdown(500n, "300").inclusionFeeStroops, 300n);
+    assert.equal(feeBreakdown(500n, 400).inclusionFeeStroops, 400n);
+  });
+
+  it("rejects invalid inclusion fee inputs", () => {
+    assert.throws(() => feeBreakdown(500n, -1n), InvalidInputError);
+    assert.throws(() => feeBreakdown(500n, "invalid"), InvalidInputError);
+    assert.throws(() => feeBreakdown(500n, 1.5), InvalidInputError);
+  });
+});
+
+describe("evaluateFeeCeiling (#309)", () => {
+  it("returns within_budget on exact ceiling equality", () => {
+    const fees = feeBreakdown(1_000n, 100n); // total = 1100n
+    const verdict = evaluateFeeCeiling(fees, 1_100n);
+    assert.equal(verdict.kind, "within_budget");
+    assert.equal(verdict.allowed, true);
+    assert.equal(verdict.exceeded, false);
+    assert.equal(verdict.totalFeeStroops, 1_100n);
+    assert.equal(verdict.feeCeilingStroops, 1_100n);
+  });
+
+  it("returns over_budget for one stroop over ceiling", () => {
+    const fees = feeBreakdown(1_001n, 100n); // total = 1101n
+    const verdict = evaluateFeeCeiling(fees, 1_100n);
+    assert.equal(verdict.kind, "over_budget");
+    assert.equal(verdict.allowed, false);
+    assert.equal(verdict.exceeded, true);
+    assert.equal(verdict.totalFeeStroops, 1_101n);
+    assert.equal(verdict.feeCeilingStroops, 1_100n);
+  });
+
+  it("handles absent ceilings (null and undefined) as within_budget", () => {
+    const fees = feeBreakdown(1_000n, 100n);
+    const vNull = evaluateFeeCeiling(fees, null);
+    assert.equal(vNull.kind, "within_budget");
+    assert.equal(vNull.allowed, true);
+    assert.equal(vNull.exceeded, false);
+    assert.equal(vNull.feeCeilingStroops, null);
+
+    const vUndef = evaluateFeeCeiling(fees, undefined);
+    assert.equal(vUndef.kind, "within_budget");
+    assert.equal(vUndef.allowed, true);
+    assert.equal(vUndef.exceeded, false);
+    assert.equal(vUndef.feeCeilingStroops, null);
+  });
+
+  it("handles large bigint values without precision loss", () => {
+    const huge = 2n ** 60n;
+    const fees = feeBreakdown(huge, 100n);
+    const verdict = evaluateFeeCeiling(fees, huge + 100n);
+    assert.equal(verdict.kind, "within_budget");
+    assert.equal(verdict.totalFeeStroops, huge + 100n);
+
+    const verdictOver = evaluateFeeCeiling(fees, huge + 99n);
+    assert.equal(verdictOver.kind, "over_budget");
+    assert.equal(verdictOver.exceeded, true);
+  });
+
+  it("returns distinct policy verdicts for blocked, undetermined, and admissible outcomes", () => {
+    const fees = feeBreakdown(1_000n, 100n);
+
+    const vBlocked = evaluateFeeCeiling(fees, 500n, "blocked");
+    assert.equal(vBlocked.kind, "blocked");
+    assert.equal(vBlocked.allowed, false);
+    assert.equal(vBlocked.totalFeeStroops, 0n);
+    assert.equal(vBlocked.exceeded, false);
+    assert.equal(vBlocked.feeCeilingStroops, 500n);
+
+    const vUndetermined = evaluateFeeCeiling(fees, 500n, { policyOutcome: "undetermined" });
+    assert.equal(vUndetermined.kind, "undetermined");
+    assert.equal(vUndetermined.allowed, false);
+    assert.equal(vUndetermined.totalFeeStroops, 0n);
+    assert.equal(vUndetermined.exceeded, false);
+
+    const vAdmissible = evaluateFeeCeiling(fees, 500n, "admissible");
+    assert.equal(vAdmissible.kind, "over_budget");
+    assert.equal(vAdmissible.allowed, false);
+    assert.equal(vAdmissible.exceeded, true);
+  });
+});
+
+describe("CostPreChecker with custom inclusion fee (#310)", () => {
+  it("uses configured inclusionFeeStroops", async () => {
+    const checker = new CostPreChecker({
+      interceptor: fakeInterceptor(admissible(1_000n)),
+      inclusionFeeStroops: 250n,
+    });
+    const decision = await checker.check(CALL);
+    assert.equal(decision.inclusionFeeStroops, 250n);
+    assert.equal(decision.totalFeeStroops, 1_250n);
+  });
+
+  it("supports per-call inclusionFee override", async () => {
+    const checker = new CostPreChecker({
+      interceptor: fakeInterceptor(admissible(1_000n)),
+      inclusionFeeStroops: 250n,
+    });
+    const decision = await checker.check(CALL, { inclusionFee: "500" });
+    assert.equal(decision.inclusionFeeStroops, 500n);
+    assert.equal(decision.totalFeeStroops, 1_500n);
   });
 });
 
@@ -313,6 +428,86 @@ describe("CostPreChecker fee ceiling validation (#345)", () => {
     const decision = await checker.check(CALL);
     assert.equal(decision.kind, "over_budget");
     assert.equal(decision.feeCeilingStroops, 1_000n);
+  });
+});
+
+describe("Inclusion-fee and fee-ceiling boundaries (issue #686)", () => {
+  const max = MAX_FEE_STROOPS;
+
+  it("accepts a zero fee ceiling as valid, maximally strict configuration", () => {
+    assert.equal(exceedsCeiling(0n, 0n), false);
+    assert.equal(exceedsCeiling(1n, 0n), true);
+  });
+
+  it("accepts the exact maximum fee ceiling as bigint and decimal string", () => {
+    assert.equal(exceedsCeiling(max, max), false);
+    assert.equal(
+      exceedsCeiling(max, max.toString() as unknown as bigint),
+      false,
+      "a decimal-string ceiling beyond Number.MAX_SAFE_INTEGER must parse exactly",
+    );
+    assert.equal(normalizeFeeStroops(max.toString(), "maxFeeStroops", true), max);
+  });
+
+  it("rejects a fee ceiling above the u64 maximum with a typed error", () => {
+    assert.throws(() => exceedsCeiling(1n, max + 1n), InvalidInputError);
+    assert.throws(
+      () => exceedsCeiling(1n, (max + 1n).toString() as unknown as bigint),
+      InvalidInputError,
+    );
+  });
+
+  it("rejects negative fee ceilings with a typed error", () => {
+    assert.throws(() => exceedsCeiling(1n, -1n), InvalidFeeCeilingError);
+    assert.throws(() => exceedsCeiling(1n, "-1" as unknown as bigint), InvalidInputError);
+  });
+
+  it("parses decimal strings beyond Number.MAX_SAFE_INTEGER without precision loss", () => {
+    const beyondSafe = "9007199254740993";
+    assert.equal(Number.isSafeInteger(Number(beyondSafe)), false);
+    assert.equal(normalizeFeeStroops(beyondSafe, "maxFeeStroops", true), 9_007_199_254_740_993n);
+    assert.equal(exceedsCeiling(9_007_199_254_740_993n, beyondSafe as unknown as bigint), false);
+    assert.equal(exceedsCeiling(9_007_199_254_740_994n, beyondSafe as unknown as bigint), true);
+  });
+
+  it("rejects malformed fee strings instead of coercing them", () => {
+    for (const bad of ["5e4", "1.5", " 1", "", "abc", "1e7"]) {
+      assert.throws(
+        () => exceedsCeiling(1n, bad as unknown as bigint),
+        InvalidInputError,
+        `expected ${JSON.stringify(bad)} to be refused`,
+      );
+    }
+  });
+
+  describe("total fee ceiling boundary (exact ceiling allowed, one stroop above rejected)", () => {
+    const inclusion = BigInt(INCLUSION_FEE);
+
+    it("prices a total exactly at the ceiling as within budget with zero surplus", async () => {
+      const resourceFee = 1_000n;
+      const ceiling = resourceFee + inclusion;
+      const checker = new CostPreChecker({
+        interceptor: fakeInterceptor(admissible(resourceFee)),
+        maxFeeStroops: ceiling,
+      });
+      const decision = await checker.check(CALL);
+      assert.equal(decision.kind, "within_budget");
+      assert.equal(decision.totalFeeStroops, ceiling);
+      assert.equal(decision.surplusStroops, 0n);
+    });
+
+    it("rejects a total one stroop above the ceiling as over budget", async () => {
+      const resourceFee = 1_000n;
+      const ceiling = resourceFee + inclusion;
+      const checker = new CostPreChecker({
+        interceptor: fakeInterceptor(admissible(resourceFee + 1n)),
+        maxFeeStroops: ceiling,
+      });
+      const decision = await checker.check(CALL);
+      assert.equal(decision.kind, "over_budget");
+      assert.equal(decision.totalFeeStroops, ceiling + 1n);
+      assert.equal(decision.surplusStroops, 0n);
+    });
   });
 });
 
@@ -640,6 +835,22 @@ describe("formatFee", () => {
     assert.equal(formatFee(9_999_999n), "0.9999999");
     assert.equal(formatFee(10_000_000n), "1");
     assert.equal(formatFee(10_000_001n), "1.0000001");
+  });
+
+  it("matches the rounding boundary table with integer-only assertions (#684)", () => {
+    // Every expectation is a string compared with ===; no floating-point value
+    // or arithmetic takes part in building or checking the result.
+    const cases: ReadonlyArray<readonly [bigint, string, string]> = [
+      [0n, "0", "zero is explicit and documented as the minimal whole number"],
+      [1n, "0.0000001", "one stroop renders with all seven decimal places"],
+      [10_000_000n, "1", "exactly one XLM renders without a decimal point"],
+      [1_500_000n, "0.15", "trailing fractional zeros are trimmed"],
+      [12_300_000n, "1.23", "trailing zeros are trimmed after the whole part"],
+      [18_446_744_073_709_551_615n, "1844674407370.9551615", "u64 max stroops"],
+    ];
+    for (const [stroops, expected, label] of cases) {
+      assert.equal(formatFee(stroops), expected, `${label}: ${stroops} stroops`);
+    }
   });
 
   it("drops trailing fractional zeros (minimal, exact convention)", () => {
@@ -1603,5 +1814,97 @@ describe("feeSource: rpc inclusion-fee quotes (issue #445)", () => {
         }),
       InvalidInputError,
     );
+  });
+});
+
+describe("fee-percentile fallback table (#683)", () => {
+  const fixed = BigInt(INCLUSION_FEE);
+  const stats = {
+    sorobanInclusionFee: { p50: "100", p90: 250, p99: 900n },
+    latestLedger: 42,
+  };
+  const percentileCases: ReadonlyArray<readonly ["p50" | "p90" | "p99", bigint]> = [
+    ["p50", 100n],
+    ["p90", 250n],
+    ["p99", 900n],
+  ];
+
+  for (const [percentile, expected] of percentileCases) {
+    it(`quotes ${percentile} as bigint stroops`, async () => {
+      const checker = new CostPreChecker({
+        interceptor: fakeInterceptor(admissible(1_000n)),
+        feeSource: "rpc",
+        percentile,
+        feeStats: async () => stats,
+      });
+      const decision = await checker.check(CALL);
+      assert.equal(decision.kind, "within_budget");
+      assert.equal(typeof decision.inclusionFeeStroops, "bigint");
+      assert.equal(decision.inclusionFeeStroops, expected);
+      assert.equal(decision.totalFeeStroops, 1_000n + expected);
+      assert.equal(decision.provenance?.feeSource, "rpc");
+      assert.equal(decision.provenance?.percentile, percentile);
+    });
+  }
+
+  it("falls back to the fixed fee for an empty stats response, never zero", async () => {
+    const checker = new CostPreChecker({
+      interceptor: fakeInterceptor(admissible(1_000n)),
+      feeSource: "rpc",
+      percentile: "p50",
+      feeStats: async () => ({}),
+    });
+    const decision = await checker.check(CALL);
+    assert.equal(decision.inclusionFeeStroops, fixed);
+    assert.ok(decision.inclusionFeeStroops > 0n);
+    assert.equal(decision.totalFeeStroops, 1_000n + fixed);
+    assert.equal(decision.provenance?.feeSource, "fixed");
+    assert.match(decision.provenance?.fallbackReason ?? "", /sorobanInclusionFee\.p50/);
+  });
+
+  it("falls back when the configured percentile is missing", async () => {
+    const checker = new CostPreChecker({
+      interceptor: fakeInterceptor(admissible(1_000n)),
+      feeSource: "rpc",
+      percentile: "p99",
+      feeStats: async () => ({ sorobanInclusionFee: { p50: "100", p90: "250" } }),
+    });
+    const decision = await checker.check(CALL);
+    assert.equal(decision.inclusionFeeStroops, fixed);
+    assert.equal(decision.provenance?.feeSource, "fixed");
+    assert.equal(decision.provenance?.percentile, "p99");
+    assert.match(decision.provenance?.fallbackReason ?? "", /sorobanInclusionFee\.p99/);
+  });
+
+  it("rejects a zero percentile value and falls back instead of pricing at zero", async () => {
+    for (const zero of [0, 0n, "0"] as const) {
+      const checker = new CostPreChecker({
+        interceptor: fakeInterceptor(admissible(1_000n)),
+        feeSource: "rpc",
+        percentile: "p90",
+        feeStats: async () => ({ sorobanInclusionFee: { p90: zero } }),
+      });
+      const decision = await checker.check(CALL);
+      assert.equal(decision.inclusionFeeStroops, fixed, `zero input ${String(zero)}`);
+      assert.ok(decision.inclusionFeeStroops > 0n);
+      assert.equal(decision.provenance?.feeSource, "fixed");
+      assert.match(decision.provenance?.fallbackReason ?? "", /positive integer/);
+    }
+  });
+
+  it("surfaces a rejected provider as a documented fallback with a reason", async () => {
+    const checker = new CostPreChecker({
+      interceptor: fakeInterceptor(admissible(1_000n)),
+      feeSource: "rpc",
+      percentile: "p50",
+      feeStats: async () => {
+        throw new Error("provider rejected the request");
+      },
+    });
+    const decision = await checker.check(CALL);
+    assert.equal(decision.kind, "within_budget");
+    assert.equal(decision.inclusionFeeStroops, fixed);
+    assert.equal(decision.provenance?.feeSource, "fixed");
+    assert.match(decision.provenance?.fallbackReason ?? "", /provider rejected the request/);
   });
 });
